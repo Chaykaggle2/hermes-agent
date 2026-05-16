@@ -9,6 +9,8 @@ sidebar_position: 3
 
 :::warning Early BETA
 Native Windows support is **early beta**. It installs, runs, and passes our Windows-footgun lint, but it hasn't been road-tested at the scale our Linux/macOS/WSL2 paths have. Expect rough edges — especially around subprocess handling, path quirks, and non-ASCII console output. Please [file issues](https://github.com/NousResearch/hermes-agent/issues) with repro steps when you hit something. If you want a battle-tested setup today, use the [Linux/macOS installer under WSL2](./windows-wsl-quickstart.md) instead.
+
+**Windows CI coverage:** the test suite runs a focused Windows-safe subset on a `windows-latest` runner (UTF-8 stdio shim, MSYS path translation, local-env Windows process tree kill, doctor Windows diagnostics). The **full** test suite still runs Linux-only; native Windows behavior outside that subset is validated by source-level lint (`scripts/check-windows-footguns.py`) and cross-platform-mocked tests. Treat anything beyond the explicit subset as "should work" until you have your own repro.
 :::
 
 Hermes runs natively on Windows 10 and Windows 11 — no WSL, no Cygwin, no Docker. This page is the deep dive: what works natively, what's WSL-only, what the installer actually does, and the Windows-specific knobs you might need to touch.
@@ -291,6 +293,46 @@ This is unrelated to Windows but sometimes surfaces first there. Usually it mean
 
 **"Works on my other machine" encoding weirdness after `git pull`.**
 If you edited Hermes config or a skill on Windows using a non-UTF-8 editor (Notepad on older Windows versions, some Chinese IMEs), the file may have been saved with a BOM. Hermes tolerates `utf-8-sig` on most config reads, but a BOM inside a folded YAML scalar (`description: >`) silently breaks YAML parsing. Re-save the file as plain UTF-8 without BOM.
+
+## Known platform exclusions on native Windows
+
+These are explicit gaps where native Windows differs from the WSL2 (or Linux/macOS) experience. They are listed here so the runtime failure mode isn't a surprise. **The dashboard core works natively** — these caveats only affect the listed sub-features.
+
+### Dashboard `/chat` embedded terminal — WSL2 only
+
+The dashboard's `/chat` tab embeds a real PTY-backed terminal via `ptyprocess`, which is POSIX-only. Native Windows would need a separate ConPTY / `pywinpty` bridge implementation. That is treated as future work and is **not** part of the current native-Windows build — `hermes doctor` will explicitly flag it under the **Windows Native Environment** block, and the dashboard itself surfaces a "use WSL2 for this pane" banner.
+
+If you need the embedded terminal, run Hermes under [WSL2](./windows-wsl-quickstart.md); the rest of the dashboard (sessions, jobs, metrics, config) works natively on Windows.
+
+### Matrix gateway — not installable natively
+
+The Matrix gateway depends on `python-olm` (E2EE), which currently requires a C/C++ build toolchain that doesn't ship cleanly with our installer on Windows. `pyproject.toml` excludes the `matrix` extra from the curated `[all]` install on every platform, but the practical effect is most acute on Windows — `uv pip install -e ".[matrix]"` will fail with native build errors. Use WSL2 (or Linux/macOS) if you need Matrix; every other messaging platform (Telegram, Discord, Slack, WhatsApp, …) works natively.
+
+### Process management footguns
+
+- **Background-process orphans**: native Windows cleanup uses a `psutil` process-tree kill on interrupt (see `tools/environments/local.py::_kill_process_windows`), with `taskkill /T /F /PID` as a fallback. This is best-effort — child processes that ignore `TerminateProcess` and don't respond to `taskkill` within the timeout will leak.
+- **`os.kill(pid, 0)` collides with `CTRL_C_EVENT`** on Windows (Python `bpo-14484`). Use `psutil.pid_exists()` instead — see the "Process management internals" section above. CI enforces this via `scripts/check-windows-footguns.py`.
+
+### Console / encoding behavior
+
+- The UTF-8 stdio shim is **best-effort**: if there's no console attached (services, redirected stdout, certain CI runners) the code-page flip silently no-ops and you may fall back to your locale code page. `hermes doctor` reports whether `HERMES_DISABLE_WINDOWS_UTF8` is set — leave it unset in normal operation.
+- Setting `HERMES_DISABLE_WINDOWS_UTF8=1` persists across shells if you exported it as a User env var. `hermes doctor` warns when it sees this so you can find it and unset it.
+
+### Diagnostics shortcut
+
+Run:
+
+```powershell
+hermes doctor
+```
+
+The `◆ Windows Native Environment (Beta)` block prints:
+
+- `hermes.cmd` shim presence and whether `%LOCALAPPDATA%\hermes\bin` is on **this shell's** PATH
+- Git Bash discovery result (and whether `HERMES_GIT_BASH_PATH` is honored or stale)
+- UTF-8 console shim status / opt-out warning
+- `npx.cmd` / `agent-browser.cmd` resolution (Playwright / browser-tool prerequisites)
+- The known dashboard `/chat` POSIX PTY limitation
 
 ## Where to go next
 

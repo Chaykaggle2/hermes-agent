@@ -83,3 +83,53 @@ jobs:
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
+
+  test-windows:
+    # Focused windows-latest job: only runs the Windows-safe test subset
+    # that exercises native Windows code paths (Windows shim/PATH, Git
+    # Bash discovery, UTF-8 stdio shim, local-env Windows kill path,
+    # doctor Windows diagnostics). The full suite has known POSIX-only
+    # dependencies (signal-cli, fcntl, ptyprocess, …) and is not expected
+    # to run cleanly on Windows.
+    #
+    # See website/docs/user-guide/windows-native.md "Windows CI coverage"
+    # for what this job validates vs. what remains Linux-only.
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Install dependencies (minimal core)
+        # Use the bare project install (no [all]) so optional extras that
+        # require native build chains on Windows (python-olm, etc.) don't
+        # block the run. The Windows-safe tests we run don't need those.
+        shell: pwsh
+        run: |
+          uv venv .venv --python 3.11
+          .venv\Scripts\Activate.ps1
+          uv pip install -e ".[dev]"
+
+      - name: Run Windows-safe tests
+        shell: pwsh
+        run: |
+          .venv\Scripts\Activate.ps1
+          python -m pytest `
+            tests/tools/test_windows_native_support.py `
+            tests/tools/test_windows_compat.py `
+            tests/tools/test_local_env_windows_msys.py `
+            tests/tools/test_local_env_windows_kill.py `
+            tests/hermes_cli/test_doctor_windows_diagnostics.py `
+            -q --tb=short
+        env:
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+          PYTHONIOENCODING: "utf-8"
+          PYTHONUTF8: "1"

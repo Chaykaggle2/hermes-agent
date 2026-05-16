@@ -105,6 +105,186 @@ def _has_provider_env_config(content: str) -> bool:
     return any(key in content for key in _PROVIDER_ENV_HINTS)
 
 
+# ---------------------------------------------------------------------------
+# Windows-native diagnostics
+# ---------------------------------------------------------------------------
+#
+# These checks complement the POSIX "◆ Command Installation" block above —
+# native Windows uses a `.cmd` shim and User-PATH entry instead of a symlink
+# in ``~/.local/bin``, and has a distinct Git Bash / UTF-8 / browser .cmd
+# resolution surface.  They run only when ``sys.platform == "win32"`` so a
+# Linux test invocation never hits any of this code.
+#
+# Coverage:
+#   1. ``%LOCALAPPDATA%\hermes\bin\hermes.cmd`` shim presence
+#   2. User PATH includes that directory
+#   3. Git Bash discovery (HERMES_GIT_BASH_PATH + fallback chain)
+#   4. ``HERMES_DISABLE_WINDOWS_UTF8`` opt-out warning
+#   5. Playwright / agent-browser .cmd shim resolution
+#   6. Known dashboard ``/chat`` POSIX-PTY limitation note
+
+def _check_windows_native_environment(
+    *,
+    check_ok,
+    check_warn,
+    check_fail,
+    check_info,
+    issues,
+    manual_issues,
+) -> None:
+    """Run the Windows-native parity diagnostics.
+
+    Split out as a top-level function (instead of inlined into
+    ``run_doctor``) so it can be unit-tested directly without spinning up
+    the full doctor pipeline.  All UI callbacks are injected so the
+    function has no side effects beyond what those callbacks do.
+    """
+    print()
+    print(color("◆ Windows Native Environment (Beta)", Colors.CYAN, Colors.BOLD))
+
+    local_appdata = os.environ.get("LOCALAPPDATA", "")
+    if not local_appdata:
+        check_warn(
+            "LOCALAPPDATA not set",
+            "(skipping Windows shim / Git Bash checks — unusual environment)",
+        )
+        return
+
+    # ---- 1. hermes.cmd shim + User PATH ----
+    hermes_bin_dir = Path(local_appdata) / "hermes" / "bin"
+    hermes_cmd = hermes_bin_dir / "hermes.cmd"
+    if hermes_cmd.exists():
+        check_ok(f"hermes.cmd shim present ({hermes_cmd})")
+    else:
+        # The shim may legitimately be absent in a from-source dev install;
+        # warn rather than fail so the dev-loop check at the bottom of
+        # ``hermes doctor`` stays green when the developer is running
+        # straight from a venv.
+        check_warn(
+            "hermes.cmd shim not found",
+            f"(expected at {hermes_cmd}; reinstall with scripts/install.ps1 if 'hermes' is not on PATH)",
+        )
+        manual_issues.append(
+            f"Reinstall Windows shim: irm https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.ps1 | iex"
+        )
+
+    path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    path_lower = {p.lower().rstrip("\\/") for p in path_entries}
+    if str(hermes_bin_dir).lower().rstrip("\\/") in path_lower:
+        check_ok(f"{hermes_bin_dir} is on PATH")
+    elif hermes_cmd.exists():
+        check_warn(
+            f"{hermes_bin_dir} not on this shell's PATH",
+            "(open a new PowerShell window — the installer adds it to User PATH "
+            "but already-running shells don't pick that up)",
+        )
+        manual_issues.append(
+            f"Open a new PowerShell terminal so the User PATH entry for {hermes_bin_dir} takes effect"
+        )
+
+    # ---- 2. Git Bash discovery ----
+    custom_bash = os.environ.get("HERMES_GIT_BASH_PATH", "").strip()
+    if custom_bash:
+        if Path(custom_bash).is_file():
+            check_ok(f"HERMES_GIT_BASH_PATH → {custom_bash}")
+        else:
+            check_fail(
+                "HERMES_GIT_BASH_PATH set but file does not exist",
+                f"({custom_bash})",
+            )
+            issues.append(
+                "HERMES_GIT_BASH_PATH points at a missing bash.exe — unset it or point at a real bash"
+            )
+    else:
+        # Walk the same fallback chain as tools/environments/local.py::_find_bash
+        # to surface exactly what the terminal tool will actually pick up.
+        candidates = [
+            Path(local_appdata) / "hermes" / "git" / "bin" / "bash.exe",
+            Path(local_appdata) / "hermes" / "git" / "usr" / "bin" / "bash.exe",
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Git" / "bin" / "bash.exe",
+            Path(local_appdata) / "Programs" / "Git" / "bin" / "bash.exe",
+        ]
+        path_bash = _safe_which("bash")
+        resolved = next((c for c in candidates if c.is_file()), None) or (
+            Path(path_bash) if path_bash else None
+        )
+        if resolved is not None:
+            check_ok(f"Git Bash discovered ({resolved})")
+            check_info(
+                "Set HERMES_GIT_BASH_PATH to pin a specific bash and skip discovery"
+            )
+        else:
+            check_fail(
+                "Git Bash not found",
+                "(Hermes runs terminal commands through Git Bash — install Git for Windows "
+                "from https://git-scm.com/download/win or re-run scripts/install.ps1)",
+            )
+            issues.append(
+                "Install Git for Windows or set HERMES_GIT_BASH_PATH to bash.exe"
+            )
+
+    # ---- 3. UTF-8 console opt-out warning ----
+    utf8_optout = os.environ.get("HERMES_DISABLE_WINDOWS_UTF8", "").strip()
+    if utf8_optout in {"1", "true", "True", "yes"}:
+        check_warn(
+            "HERMES_DISABLE_WINDOWS_UTF8 is set",
+            "(falling back to the locale code page — non-ASCII output can render as '?' "
+            "or raise UnicodeEncodeError; unset this unless you are actively bisecting an encoding bug)",
+        )
+        manual_issues.append(
+            "Unset HERMES_DISABLE_WINDOWS_UTF8 unless you specifically need the legacy cp1252 stdio path"
+        )
+    else:
+        check_ok("UTF-8 console shim enabled (HERMES_DISABLE_WINDOWS_UTF8 not set)")
+
+    # ---- 4. Playwright / agent-browser .cmd resolution ----
+    # On Windows, CreateProcessW cannot execute shebang scripts directly —
+    # the agent must always resolve to the .cmd shim (`npx.cmd`,
+    # `agent-browser.cmd`, `playwright.cmd`). ``shutil.which`` honors
+    # PATHEXT, so the bare name is fine *as long as a .cmd is in fact on
+    # PATH*. This check makes the failure mode explicit if it isn't.
+    for cmd_name in ("npx", "agent-browser"):
+        resolved = _safe_which(cmd_name)
+        if not resolved:
+            # agent-browser is optional unless the user actually invokes browser
+            # tools — surface as info rather than warn so a Telegram-only user
+            # isn't badgered.
+            if cmd_name == "agent-browser":
+                check_info(
+                    "agent-browser not on PATH "
+                    "(browser tools will be unavailable — run 'npm install -g agent-browser' to enable)"
+                )
+            else:
+                check_warn(
+                    f"{cmd_name} not on PATH",
+                    "(needed for browser tools; install Node.js or re-run scripts/install.ps1)",
+                )
+            continue
+        if resolved.lower().endswith(".cmd") or resolved.lower().endswith(".bat") or resolved.lower().endswith(".exe"):
+            check_ok(f"{cmd_name} resolves to {Path(resolved).name}")
+        else:
+            check_warn(
+                f"{cmd_name} resolved to an extensionless path",
+                f"({resolved}) — CreateProcessW cannot execute shebang scripts on Windows; "
+                "ensure the .cmd shim is on PATH (PATHEXT must include .CMD)",
+            )
+            manual_issues.append(
+                f"Ensure {cmd_name}.cmd is on PATH so Hermes can launch it via CreateProcessW"
+            )
+
+    # ---- 5. Dashboard /chat known limitation ----
+    # Do not lie about this. The dashboard core works natively; the embedded
+    # terminal pane needs a POSIX PTY and we have not implemented a
+    # ConPTY/pywinpty bridge yet. Surface it in doctor so users see it
+    # before they hit the in-app banner.
+    check_info(
+        "Dashboard /chat embedded terminal: not available on native Windows "
+        "(needs POSIX PTY; use WSL2 for the terminal pane — the rest of the dashboard works)"
+    )
+
+
+
 def _honcho_is_configured_for_doctor() -> bool:
     """Return True when Honcho is configured, even if this process has no active session."""
     try:
@@ -1001,6 +1181,19 @@ def run_doctor(args):
                         manual_issues.append(f"Add {_cmd_link_display} to your PATH")
                 else:
                     issues.append(f"Missing {_cmd_link_display}/hermes symlink — run 'hermes doctor --fix'")
+
+    # =========================================================================
+    # Check: Windows-native command shim, Git Bash, UTF-8 opt-out
+    # =========================================================================
+    if sys.platform == "win32":
+        _check_windows_native_environment(
+            check_ok=check_ok,
+            check_warn=check_warn,
+            check_fail=check_fail,
+            check_info=check_info,
+            issues=issues,
+            manual_issues=manual_issues,
+        )
 
     # =========================================================================
     # Check: External tools

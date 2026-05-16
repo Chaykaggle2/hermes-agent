@@ -560,7 +560,7 @@ class LocalEnvironment(BaseEnvironment):
 
         try:
             if _IS_WINDOWS:
-                proc.terminate()
+                self._kill_process_windows(proc)
             else:
                 try:
                     pgid = os.getpgid(proc.pid)
@@ -593,6 +593,127 @@ class LocalEnvironment(BaseEnvironment):
         except (ProcessLookupError, PermissionError, OSError):
             try:
                 proc.kill()
+            except Exception:
+                pass
+
+    def _kill_process_windows(self, proc):
+        """Terminate ``proc`` and its full child tree on Windows.
+
+        Background:
+            The legacy implementation called ``proc.terminate()`` only,
+            which sends ``TerminateProcess`` to the shell wrapper alone.
+            Any child processes (``npm.cmd`` → ``node.exe``,
+            ``bash.exe`` → grandchildren, etc.) were orphaned and kept
+            running, leaking handles and occasionally racing with the
+            next ``Popen`` call. This mirrors the POSIX process-group
+            kill done above by enumerating the wrapper's descendants
+            via ``psutil`` and terminating bottom-up.
+
+        Strategy (best-effort, never raises):
+            1. Walk ``psutil.Process(proc.pid).children(recursive=True)``,
+               ``terminate()`` each, wait briefly, then ``kill()`` the
+               survivors.
+            2. ``terminate()`` the wrapper itself; if it survives, ``kill()``.
+            3. If ``psutil`` is unavailable for some reason, fall back to
+               ``taskkill /T /F /PID`` (ships with every Windows host)
+               and finally ``proc.terminate()`` so we never leave the
+               caller worse off than before.
+
+        POSIX behavior is untouched — this method is only entered from
+        the ``_IS_WINDOWS`` branch of ``_kill_process``.
+        """
+        try:
+            import psutil  # type: ignore
+        except Exception:
+            # psutil missing — keep behavior strictly no-worse than before.
+            self._kill_process_windows_taskkill(proc)
+            return
+
+        try:
+            parent = psutil.Process(proc.pid)
+        except psutil.NoSuchProcess:
+            return
+        except Exception:
+            # Couldn't introspect — fall back to taskkill which doesn't
+            # require psutil-level handle access.
+            self._kill_process_windows_taskkill(proc)
+            return
+
+        # Snapshot the tree before we start terminating — children
+        # spawned mid-iteration are still picked up by the recursive
+        # walk because psutil re-reads each call, but we want a stable
+        # initial set for the polite TerminateProcess pass.
+        try:
+            descendants = parent.children(recursive=True)
+        except Exception:
+            descendants = []
+
+        for child in descendants:
+            try:
+                child.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            except Exception:
+                continue
+
+        # Wait briefly for the polite TerminateProcess pass to settle.
+        try:
+            gone, alive = psutil.wait_procs(descendants, timeout=1.0)
+        except Exception:
+            alive = descendants
+
+        for child in alive or []:
+            try:
+                child.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            except Exception:
+                continue
+
+        # Finally drop the wrapper itself. Polite first, hard if it
+        # didn't take.
+        try:
+            parent.terminate()
+            try:
+                parent.wait(timeout=1.0)
+            except psutil.TimeoutExpired:
+                try:
+                    parent.kill()
+                except Exception:
+                    pass
+        except psutil.NoSuchProcess:
+            return
+        except Exception:
+            # Last-resort: same call the old code path used.
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def _kill_process_windows_taskkill(self, proc):
+        """psutil-free fallback for Windows process-tree kill.
+
+        Invoked only when ``psutil`` itself failed to import or to
+        attach to the wrapper PID — both are very unusual on Windows
+        since ``psutil`` is a hard dependency, but this guarantees we
+        never regress against the pre-change ``proc.terminate()``
+        behavior.
+
+        Uses ``taskkill /T /F /PID <pid>`` which ships with every
+        supported Windows host (Win10 / Win11 / Server 2016+) and
+        terminates the entire child tree.
+        """
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            try:
+                proc.terminate()
             except Exception:
                 pass
 
