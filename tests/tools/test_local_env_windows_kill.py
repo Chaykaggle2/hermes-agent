@@ -303,7 +303,7 @@ class TestPosixUnchanged:
         env._kill_process(proc)  # must not raise
 
         # SIGTERM was sent to the process group via killpg.
-        assert killpg_calls, "Expected POSIX branch to call os.killpg"  # windows-footgun: ok — POSIX-branch assertion
+        assert killpg_calls, "POSIX branch should have signalled the process group"
         # Sentinel: first call carries SIGTERM, not 0.
         import signal as _signal
         assert killpg_calls[0][1] == _signal.SIGTERM

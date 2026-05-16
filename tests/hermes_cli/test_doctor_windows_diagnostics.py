@@ -265,9 +265,12 @@ class TestDashboardChatLimitation:
         c = _Collector()
         doctor_mod._check_windows_native_environment(**c.make_callbacks())
 
-        assert any("Dashboard /chat" in t and "not available on native Windows" in t
-                   for t in c.info)
-        assert any("WSL2" in t for t in c.info)
+        chat_msgs = [t for t in c.info if "Dashboard /chat" in t]
+        assert len(chat_msgs) == 1, (
+            f"Expected exactly one dashboard /chat limitation note, got {len(chat_msgs)}"
+        )
+        assert "not available on native Windows" in chat_msgs[0]
+        assert "WSL2" in chat_msgs[0]
 
 
 class TestGuardedAtRunDoctor:
